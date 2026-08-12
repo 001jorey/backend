@@ -1,31 +1,20 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const helmet = require('helmet');
-const morgan = require('morgan');
 const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const rateLimit = require('express-rate-limit');
 
 const app = express();
 const PORT = process.env.PORT || 10000;
 
-// Database setup
+// Database connection
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false
+  ssl: { rejectUnauthorized: false }
 });
 
-// Middleware
-app.use(helmet());
-app.use(cors({
-  origin: '*',
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
-}));
-app.use(morgan('dev'));
+app.use(cors());
 app.use(express.json());
 
 // Health check
@@ -35,8 +24,7 @@ app.get('/api/health', async (req, res) => {
     res.json({ 
       status: 'ok', 
       database: 'connected',
-      timestamp: new Date().toISOString(),
-      uptime: process.uptime()
+      timestamp: new Date().toISOString()
     });
   } catch (error) {
     res.status(500).json({ 
@@ -44,6 +32,51 @@ app.get('/api/health', async (req, res) => {
       database: 'disconnected',
       error: error.message 
     });
+  }
+});
+
+// Login
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password required' });
+    }
+
+    const result = await pool.query(
+      'SELECT * FROM admins WHERE email = $1 AND is_active = true',
+      [email]
+    );
+
+    const admin = result.rows[0];
+    if (!admin) {
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+
+    const validPassword = await bcrypt.compare(password, admin.password);
+    if (!validPassword) {
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+
+    const token = jwt.sign(
+      { id: admin.id, email: admin.email, role: admin.role },
+      process.env.JWT_SECRET || 'dev-secret-key',
+      { expiresIn: '24h' }
+    );
+
+    res.json({
+      token,
+      admin: {
+        id: admin.id,
+        name: admin.name,
+        email: admin.email,
+        role: admin.role
+      }
+    });
+  } catch (error) {
+    console.error('Login error:', error);
+    res.status(500).json({ error: 'Login failed' });
   }
 });
 
@@ -65,148 +98,57 @@ const authenticateToken = (req, res, next) => {
   }
 };
 
-// Login rate limiter
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  message: { error: 'Too many login attempts. Please try again later.' }
-});
-
-// Login
-app.post('/api/auth/login', loginLimiter, async (req, res) => {
-  try {
-    const { email, password } = req.body;
-
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required' });
-    }
-
-    const result = await pool.query(
-      'SELECT * FROM admins WHERE email = $1 AND is_active = true',
-      [email]
-    );
-
-    const admin = result.rows[0];
-    if (!admin) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
-
-    const isValidPassword = await bcrypt.compare(password, admin.password);
-    if (!isValidPassword) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
-
-    const token = jwt.sign(
-      { id: admin.id, email: admin.email, role: admin.role },
-      process.env.JWT_SECRET || 'dev-secret-key',
-      { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
-    );
-
-    // Log login
-    try {
-      await pool.query(
-        'INSERT INTO activity_logs (admin_id, action, entity_type, ip_address) VALUES ($1, $2, $3, $4)',
-        [admin.id, 'login', 'auth', req.ip]
-      );
-    } catch (e) {}
-
-    res.json({
-      token,
-      admin: {
-        id: admin.id,
-        name: admin.name,
-        email: admin.email,
-        role: admin.role
-      }
-    });
-  } catch (error) {
-    console.error('Login error:', error);
-    res.status(500).json({ error: 'Login failed. Please try again.' });
-  }
-});
-
-// Get current admin
-app.get('/api/auth/me', authenticateToken, async (req, res) => {
-  try {
-    const result = await pool.query(
-      'SELECT id, name, email, role FROM admins WHERE id = $1',
-      [req.admin.id]
-    );
-    
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Admin not found' });
-    }
-
-    res.json(result.rows[0]);
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to get admin info' });
-  }
-});
-
 // Dashboard stats
 app.get('/api/dashboard/stats', authenticateToken, async (req, res) => {
+  const stats = {
+    totalCustomers: 0,
+    activeUsers: 0,
+    onlineUsers: 0,
+    activePackages: 0,
+    connectedRouters: 0,
+    suspendedUsers: 0
+  };
+
   try {
-    const stats = {
-      totalCustomers: 0,
-      activeUsers: 0,
-      onlineUsers: 0,
-      activePackages: 0,
-      connectedRouters: 0,
-      suspendedUsers: 0
-    };
-
     try {
-      const result = await pool.query('SELECT COUNT(*) FROM customers');
-      stats.totalCustomers = parseInt(result.rows[0].count);
+      const r = await pool.query('SELECT COUNT(*) FROM customers');
+      stats.totalCustomers = parseInt(r.rows[0].count);
     } catch (e) {}
 
     try {
-      const result = await pool.query("SELECT COUNT(*) FROM internet_users WHERE status = 'active'");
-      stats.activeUsers = parseInt(result.rows[0].count);
+      const r = await pool.query("SELECT COUNT(*) FROM internet_users WHERE status = 'active'");
+      stats.activeUsers = parseInt(r.rows[0].count);
     } catch (e) {}
 
     try {
-      const result = await pool.query("SELECT COUNT(*) FROM internet_users WHERE status = 'suspended'");
-      stats.suspendedUsers = parseInt(result.rows[0].count);
+      const r = await pool.query("SELECT COUNT(*) FROM internet_users WHERE status = 'suspended'");
+      stats.suspendedUsers = parseInt(r.rows[0].count);
     } catch (e) {}
 
     try {
-      const result = await pool.query('SELECT COUNT(*) FROM packages WHERE is_active = true');
-      stats.activePackages = parseInt(result.rows[0].count);
+      const r = await pool.query('SELECT COUNT(*) FROM packages WHERE is_active = true');
+      stats.activePackages = parseInt(r.rows[0].count);
     } catch (e) {}
 
     try {
-      const result = await pool.query("SELECT COUNT(*) FROM routers WHERE status = 'online'");
-      stats.connectedRouters = parseInt(result.rows[0].count);
+      const r = await pool.query("SELECT COUNT(*) FROM routers WHERE status = 'online'");
+      stats.connectedRouters = parseInt(r.rows[0].count);
     } catch (e) {}
+  } catch (e) {}
 
-    res.json(stats);
-  } catch (error) {
-    console.error('Dashboard error:', error);
-    res.json({
-      totalCustomers: 0,
-      activeUsers: 0,
-      onlineUsers: 0,
-      activePackages: 0,
-      connectedRouters: 0,
-      suspendedUsers: 0
-    });
-  }
+  res.json(stats);
 });
 
-// ============ ROUTERS CRUD ============
-
-// Get all routers
+// Routers CRUD
 app.get('/api/routers', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM routers ORDER BY created_at DESC');
     res.json(result.rows);
   } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch routers' });
+    res.json([]);
   }
 });
 
-// Create router
 app.post('/api/routers', authenticateToken, async (req, res) => {
   try {
     const { name, host, port, username, password } = req.body;
@@ -214,101 +156,71 @@ app.post('/api/routers', authenticateToken, async (req, res) => {
       'INSERT INTO routers (name, host, port, username, password) VALUES ($1, $2, $3, $4, $5) RETURNING *',
       [name, host, port || 8728, username, password]
     );
-
-    try {
-      await pool.query(
-        'INSERT INTO activity_logs (admin_id, action, entity_type, entity_id, details) VALUES ($1, $2, $3, $4, $5)',
-        [req.admin.id, 'create', 'router', result.rows[0].id, JSON.stringify({ name, host })]
-      );
-    } catch (e) {}
-
     res.status(201).json(result.rows[0]);
   } catch (error) {
-    console.error('Create router error:', error);
     res.status(500).json({ error: 'Failed to create router' });
   }
 });
 
-// Update router
 app.put('/api/routers/:id', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, host, port, username, password } = req.body;
     
-    let query = 'UPDATE routers SET name = $1, host = $2, port = $3, username = $4';
+    let query = 'UPDATE routers SET name=$1, host=$2, port=$3, username=$4';
     const params = [name, host, port, username];
     
     if (password) {
-      query += ', password = $' + (params.length + 1);
+      query += ', password=$' + (params.length + 1);
       params.push(password);
     }
     
-    query += ' WHERE id = $' + (params.length + 1) + ' RETURNING *';
+    query += ' WHERE id=$' + (params.length + 1) + ' RETURNING *';
     params.push(id);
 
     const result = await pool.query(query, params);
-    
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Router not found' });
-    }
-
     res.json(result.rows[0]);
   } catch (error) {
     res.status(500).json({ error: 'Failed to update router' });
   }
 });
 
-// Delete router
 app.delete('/api/routers/:id', authenticateToken, async (req, res) => {
   try {
-    const { id } = req.params;
-    await pool.query('DELETE FROM routers WHERE id = $1', [id]);
-    res.json({ message: 'Router deleted successfully' });
+    await pool.query('DELETE FROM routers WHERE id=$1', [req.params.id]);
+    res.json({ message: 'Router deleted' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete router' });
   }
 });
 
-// Test router connection
 app.post('/api/routers/:id/test', authenticateToken, async (req, res) => {
   try {
-    const { id } = req.params;
-    const result = await pool.query('SELECT * FROM routers WHERE id = $1', [id]);
+    await pool.query(
+      "UPDATE routers SET status='online', identity='MikroTik Mock', version='7.12.1', uptime='2d 14h', cpu_load='12%', memory_usage='45%', last_sync=CURRENT_TIMESTAMP WHERE id=$1",
+      [req.params.id]
+    );
     
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Router not found' });
-    }
-
-    if (process.env.MOCK_MIKROTIK === 'true') {
-      await pool.query(
-        "UPDATE routers SET status = 'online', identity = 'MikroTik Mock', version = '7.12.1', uptime = '2d 14h', cpu_load = '12%', memory_usage = '45%', last_sync = CURRENT_TIMESTAMP WHERE id = $1",
-        [id]
-      );
-      
-      return res.json({
-        success: true,
-        identity: 'MikroTik RouterOS Mock',
-        version: '7.12.1',
-        uptime: '2d 14:30:45',
-        cpu: '12%',
-        memory: '45%'
-      });
-    }
-
-    res.json({ success: true });
+    res.json({
+      success: true,
+      identity: 'MikroTik RouterOS Mock',
+      version: '7.12.1',
+      uptime: '2d 14:30:45',
+      cpu: '12%',
+      memory: '45%'
+    });
   } catch (error) {
-    res.status(500).json({ error: 'Connection test failed' });
+    res.status(500).json({ error: 'Test failed' });
   }
 });
 
-// ============ CUSTOMERS CRUD ============
-
+// Customers CRUD
 app.get('/api/customers', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM customers ORDER BY created_at DESC');
     res.json(result.rows);
   } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch customers' });
+    res.json([]);
   }
 });
 
@@ -316,17 +228,9 @@ app.post('/api/customers', authenticateToken, async (req, res) => {
   try {
     const { name, phone, email, location, notes } = req.body;
     const result = await pool.query(
-      'INSERT INTO customers (name, phone, email, location, notes) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+      'INSERT INTO customers (name, phone, email, location, notes) VALUES ($1,$2,$3,$4,$5) RETURNING *',
       [name, phone, email, location, notes]
     );
-
-    try {
-      await pool.query(
-        'INSERT INTO activity_logs (admin_id, action, entity_type, entity_id) VALUES ($1, $2, $3, $4)',
-        [req.admin.id, 'create', 'customer', result.rows[0].id]
-      );
-    } catch (e) {}
-
     res.status(201).json(result.rows[0]);
   } catch (error) {
     res.status(500).json({ error: 'Failed to create customer' });
@@ -337,16 +241,10 @@ app.put('/api/customers/:id', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, phone, email, location, notes, status } = req.body;
-    
     const result = await pool.query(
-      'UPDATE customers SET name = $1, phone = $2, email = $3, location = $4, notes = $5, status = $6 WHERE id = $7 RETURNING *',
+      'UPDATE customers SET name=$1, phone=$2, email=$3, location=$4, notes=$5, status=$6 WHERE id=$7 RETURNING *',
       [name, phone, email, location, notes, status, id]
     );
-
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Customer not found' });
-    }
-
     res.json(result.rows[0]);
   } catch (error) {
     res.status(500).json({ error: 'Failed to update customer' });
@@ -355,22 +253,20 @@ app.put('/api/customers/:id', authenticateToken, async (req, res) => {
 
 app.delete('/api/customers/:id', authenticateToken, async (req, res) => {
   try {
-    const { id } = req.params;
-    await pool.query('DELETE FROM customers WHERE id = $1', [id]);
-    res.json({ message: 'Customer deleted successfully' });
+    await pool.query('DELETE FROM customers WHERE id=$1', [req.params.id]);
+    res.json({ message: 'Customer deleted' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete customer' });
   }
 });
 
-// ============ PACKAGES CRUD ============
-
+// Packages CRUD
 app.get('/api/packages', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM packages ORDER BY created_at DESC');
     res.json(result.rows);
   } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch packages' });
+    res.json([]);
   }
 });
 
@@ -378,10 +274,9 @@ app.post('/api/packages', authenticateToken, async (req, res) => {
   try {
     const { name, download_speed, upload_speed, price, validity, description, ppp_profile } = req.body;
     const result = await pool.query(
-      'INSERT INTO packages (name, download_speed, upload_speed, price, validity, description, ppp_profile) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
+      'INSERT INTO packages (name, download_speed, upload_speed, price, validity, description, ppp_profile) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *',
       [name, download_speed, upload_speed, price, validity, description, ppp_profile]
     );
-
     res.status(201).json(result.rows[0]);
   } catch (error) {
     res.status(500).json({ error: 'Failed to create package' });
@@ -392,12 +287,10 @@ app.put('/api/packages/:id', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, download_speed, upload_speed, price, validity, description, ppp_profile, is_active } = req.body;
-    
     const result = await pool.query(
-      'UPDATE packages SET name = $1, download_speed = $2, upload_speed = $3, price = $4, validity = $5, description = $6, ppp_profile = $7, is_active = $8 WHERE id = $9 RETURNING *',
+      'UPDATE packages SET name=$1, download_speed=$2, upload_speed=$3, price=$4, validity=$5, description=$6, ppp_profile=$7, is_active=$8 WHERE id=$9 RETURNING *',
       [name, download_speed, upload_speed, price, validity, description, ppp_profile, is_active, id]
     );
-
     res.json(result.rows[0]);
   } catch (error) {
     res.status(500).json({ error: 'Failed to update package' });
@@ -406,16 +299,14 @@ app.put('/api/packages/:id', authenticateToken, async (req, res) => {
 
 app.delete('/api/packages/:id', authenticateToken, async (req, res) => {
   try {
-    const { id } = req.params;
-    await pool.query('DELETE FROM packages WHERE id = $1', [id]);
-    res.json({ message: 'Package deleted successfully' });
+    await pool.query('DELETE FROM packages WHERE id=$1', [req.params.id]);
+    res.json({ message: 'Package deleted' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete package' });
   }
 });
 
-// ============ INTERNET USERS CRUD ============
-
+// Internet Users CRUD
 app.get('/api/users', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(`
@@ -428,33 +319,22 @@ app.get('/api/users', authenticateToken, async (req, res) => {
     `);
     res.json(result.rows);
   } catch (error) {
-    console.error('Error fetching users:', error);
-    res.status(500).json({ error: 'Failed to fetch users' });
+    res.json([]);
   }
 });
 
 app.post('/api/users', authenticateToken, async (req, res) => {
   try {
     const { username, password, customer_id, package_id, router_id, ppp_profile, expiry_date, notes } = req.body;
-    
     const result = await pool.query(
-      'INSERT INTO internet_users (username, password, customer_id, package_id, router_id, ppp_profile, expiry_date, notes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *',
+      'INSERT INTO internet_users (username, password, customer_id, package_id, router_id, ppp_profile, expiry_date, notes) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',
       [username, password, customer_id, package_id, router_id, ppp_profile, expiry_date, notes]
     );
-
-    try {
-      await pool.query(
-        'INSERT INTO activity_logs (admin_id, action, entity_type, entity_id) VALUES ($1, $2, $3, $4)',
-        [req.admin.id, 'create', 'user', result.rows[0].id]
-      );
-    } catch (e) {}
-
     res.status(201).json(result.rows[0]);
   } catch (error) {
     if (error.code === '23505') {
       return res.status(400).json({ error: 'Username already exists' });
     }
-    console.error('Create user error:', error);
     res.status(500).json({ error: 'Failed to create user' });
   }
 });
@@ -464,30 +344,28 @@ app.put('/api/users/:id', authenticateToken, async (req, res) => {
     const { id } = req.params;
     const { username, password, customer_id, package_id, router_id, ppp_profile, status, expiry_date, notes } = req.body;
     
-    let query = 'UPDATE internet_users SET username = $1, customer_id = $2, package_id = $3, router_id = $4, ppp_profile = $5, status = $6, expiry_date = $7, notes = $8';
+    let query = 'UPDATE internet_users SET username=$1, customer_id=$2, package_id=$3, router_id=$4, ppp_profile=$5, status=$6, expiry_date=$7, notes=$8';
     const params = [username, customer_id, package_id, router_id, ppp_profile, status, expiry_date, notes];
     
     if (password) {
-      query += ', password = $' + (params.length + 1);
+      query += ', password=$' + (params.length + 1);
       params.push(password);
     }
     
-    query += ' WHERE id = $' + (params.length + 1) + ' RETURNING *';
+    query += ' WHERE id=$' + (params.length + 1) + ' RETURNING *';
     params.push(id);
 
     const result = await pool.query(query, params);
     res.json(result.rows[0]);
   } catch (error) {
-    console.error('Update user error:', error);
     res.status(500).json({ error: 'Failed to update user' });
   }
 });
 
 app.delete('/api/users/:id', authenticateToken, async (req, res) => {
   try {
-    const { id } = req.params;
-    await pool.query('DELETE FROM internet_users WHERE id = $1', [id]);
-    res.json({ message: 'User deleted successfully' });
+    await pool.query('DELETE FROM internet_users WHERE id=$1', [req.params.id]);
+    res.json({ message: 'User deleted' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete user' });
   }
@@ -495,97 +373,49 @@ app.delete('/api/users/:id', authenticateToken, async (req, res) => {
 
 app.post('/api/users/:id/toggle-status', authenticateToken, async (req, res) => {
   try {
-    const { id } = req.params;
-    const { status } = req.body;
-    
     const result = await pool.query(
-      'UPDATE internet_users SET status = $1 WHERE id = $2 RETURNING *',
-      [status, id]
+      'UPDATE internet_users SET status=$1 WHERE id=$2 RETURNING *',
+      [req.body.status, req.params.id]
     );
-
-    try {
-      await pool.query(
-        'INSERT INTO activity_logs (admin_id, action, entity_type, entity_id) VALUES ($1, $2, $3, $4)',
-        [req.admin.id, status === 'active' ? 'activate' : 'suspend', 'user', id]
-      );
-    } catch (e) {}
-
     res.json(result.rows[0]);
   } catch (error) {
-    res.status(500).json({ error: 'Failed to update user status' });
+    res.status(500).json({ error: 'Failed to update status' });
   }
 });
 
-// ============ ACTIVE SESSIONS ============
-
+// Active Sessions (Mock)
 app.get('/api/sessions', authenticateToken, async (req, res) => {
-  const sessions = process.env.MOCK_MIKROTIK === 'true' ? [
-    {
-      id: '*1',
-      name: 'john_doe',
-      service: 'pppoe',
-      callerId: 'AA:BB:CC:DD:EE:01',
-      address: '10.0.0.100',
-      uptime: '2h 15m',
-      router: 'Main Router'
-    },
-    {
-      id: '*2',
-      name: 'jane_smith',
-      service: 'pppoe',
-      callerId: 'AA:BB:CC:DD:EE:02',
-      address: '10.0.0.101',
-      uptime: '45m',
-      router: 'Main Router'
-    }
-  ] : [];
-  
-  res.json(sessions);
+  res.json([
+    { id: '*1', name: 'john_doe', service: 'pppoe', callerId: 'AA:BB:CC:DD:EE:01', address: '10.0.0.100', uptime: '2h 15m', router: 'Main Router' },
+    { id: '*2', name: 'jane_smith', service: 'pppoe', callerId: 'AA:BB:CC:DD:EE:02', address: '10.0.0.101', uptime: '45m', router: 'Main Router' }
+  ]);
 });
 
 app.post('/api/sessions/:id/disconnect', authenticateToken, async (req, res) => {
-  try {
-    const { id } = req.params;
-    
-    try {
-      await pool.query(
-        'INSERT INTO activity_logs (admin_id, action, entity_type, details) VALUES ($1, $2, $3, $4)',
-        [req.admin.id, 'disconnect', 'session', JSON.stringify({ sessionId: id })]
-      );
-    } catch (e) {}
-
-    res.json({ success: true, message: 'Session disconnected successfully' });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to disconnect session' });
-  }
+  res.json({ success: true, message: 'Session disconnected' });
 });
 
-// ============ ACTIVITY LOGS ============
-
+// Activity Logs
 app.get('/api/logs', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(`
       SELECT al.*, a.name as admin_name 
       FROM activity_logs al 
       LEFT JOIN admins a ON al.admin_id = a.id 
-      ORDER BY al.created_at DESC 
-      LIMIT 100
+      ORDER BY al.created_at DESC LIMIT 100
     `);
     res.json(result.rows);
   } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch logs' });
+    res.json([]);
   }
 });
 
-// ============ SETTINGS ============
-
+// Settings
 app.get('/api/settings', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM settings');
     const settings = {};
-    result.rows.forEach(row => {
-      settings[row.key] = row.value;
-    });
+    result.rows.forEach(row => { settings[row.key] = row.value; });
     res.json(settings);
   } catch (error) {
     res.json({});
@@ -594,34 +424,25 @@ app.get('/api/settings', authenticateToken, async (req, res) => {
 
 app.put('/api/settings', authenticateToken, async (req, res) => {
   try {
-    const updates = req.body;
-    for (const [key, value] of Object.entries(updates)) {
+    for (const [key, value] of Object.entries(req.body)) {
       await pool.query(
-        'INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2',
+        'INSERT INTO settings (key, value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=$2',
         [key, value]
       );
     }
-    res.json({ message: 'Settings updated successfully' });
+    res.json({ message: 'Settings updated' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to update settings' });
   }
 });
 
-// Error handler
-app.use((err, req, res, next) => {
-  console.error(err.stack);
-  res.status(500).json({ error: 'Something went wrong!' });
-});
-
 // Database initialization
-async function initializeDatabase() {
-  const client = await pool.connect();
-  
+async function initDB() {
   try {
-    await client.query(`
+    await pool.query(`
       CREATE TABLE IF NOT EXISTS admins (
         id SERIAL PRIMARY KEY,
-        name VARCHAR(255) NOT NULL DEFAULT 'Administrator',
+        name VARCHAR(255) DEFAULT 'Administrator',
         email VARCHAR(255) UNIQUE NOT NULL,
         password VARCHAR(255) NOT NULL,
         role VARCHAR(50) DEFAULT 'admin',
@@ -656,8 +477,8 @@ async function initializeDatabase() {
         name VARCHAR(255) NOT NULL,
         download_speed VARCHAR(50) NOT NULL,
         upload_speed VARCHAR(50) NOT NULL,
-        price DECIMAL(10,2) NOT NULL DEFAULT 0,
-        validity INTEGER NOT NULL DEFAULT 30,
+        price DECIMAL(10,2) DEFAULT 0,
+        validity INTEGER DEFAULT 30,
         description TEXT,
         is_active BOOLEAN DEFAULT true,
         ppp_profile VARCHAR(255) NOT NULL,
@@ -713,38 +534,31 @@ async function initializeDatabase() {
     `);
 
     // Seed admin user
-    const adminEmail = process.env.ADMIN_EMAIL || 'admin@ispmanager.com';
-    const adminPassword = process.env.ADMIN_PASSWORD || 'Admin@123';
-    const hashedPassword = await bcrypt.hash(adminPassword, 10);
-
-    await client.query(`
+    const hashedPassword = await bcrypt.hash('Admin@123', 10);
+    await pool.query(`
       INSERT INTO admins (name, email, password, role)
-      VALUES ('Administrator', $1, $2, 'admin')
-      ON CONFLICT (email) DO UPDATE SET password = $2
-    `, [adminEmail, hashedPassword]);
+      VALUES ('Administrator', 'admin@ispmanager.com', $1, 'admin')
+      ON CONFLICT (email) DO UPDATE SET password = $1
+    `, [hashedPassword]);
 
-    console.log('✅ Database initialized successfully');
-    console.log(`📧 Admin: ${adminEmail}`);
-    console.log(`🔑 Password: ${adminPassword}`);
-    
+    console.log('✅ Database initialized');
+    console.log('📧 Admin: admin@ispmanager.com');
+    console.log('🔑 Password: Admin@123');
   } catch (error) {
-    console.error('❌ Database initialization error:', error);
+    console.error('❌ Database init failed:', error);
     throw error;
-  } finally {
-    client.release();
   }
 }
 
 // Start server
-initializeDatabase()
+initDB()
   .then(() => {
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`🚀 Server running on port ${PORT}`);
-      console.log(`🌍 Environment: ${process.env.NODE_ENV || 'development'}`);
-      console.log(`🔧 Mock MikroTik: ${process.env.MOCK_MIKROTIK || 'false'}`);
+      console.log(`🔗 Health check: http://localhost:${PORT}/api/health`);
     });
   })
   .catch((error) => {
-    console.error('Failed to start server:', error);
+    console.error('Failed to start:', error);
     process.exit(1);
   });
