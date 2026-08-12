@@ -1,13 +1,11 @@
 {
-  "name": "backend",
+  "name": "isp-manager-backend",
   "version": "1.0.0",
-  "description": "ISP Manager - Backend API",
+  "description": "ISP Manager Backend API",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js",
-    "build": "echo 'No build required'",
-    "install": "echo 'Installing backend dependencies'"
+    "dev": "node server.js"
   },
   "dependencies": {
     "express": "^4.18.2",
@@ -19,5 +17,8 @@
     "jsonwebtoken": "^9.0.2",
     "express-rate-limit": "^7.1.4",
     "dotenv": "^16.3.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
   }
 }

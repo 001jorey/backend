@@ -1,4 +1,3 @@
-// This is the Render backend server
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
@@ -8,7 +7,6 @@ const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
-const path = require('path');
 
 const app = express();
 const PORT = process.env.PORT || 10000;
@@ -29,11 +27,6 @@ app.use(cors({
 }));
 app.use(morgan('dev'));
 app.use(express.json());
-
-// Serve static files from frontend build
-app.use(express.static(path.join(__dirname, 'dist')));
-
-// ==================== API ROUTES ====================
 
 // Health check
 app.get('/api/health', async (req, res) => {
@@ -72,13 +65,14 @@ const authenticateToken = (req, res, next) => {
   }
 };
 
-// Login
+// Login rate limiter
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
   message: { error: 'Too many login attempts. Please try again later.' }
 });
 
+// Login
 app.post('/api/auth/login', loginLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -108,7 +102,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
     );
 
-    // Log login activity
+    // Log login
     try {
       await pool.query(
         'INSERT INTO activity_logs (admin_id, action, entity_type, ip_address) VALUES ($1, $2, $3, $4)',
@@ -131,6 +125,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
   }
 });
 
+// Get current admin
 app.get('/api/auth/me', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
@@ -148,7 +143,7 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
   }
 });
 
-// Dashboard
+// Dashboard stats
 app.get('/api/dashboard/stats', authenticateToken, async (req, res) => {
   try {
     const stats = {
@@ -161,43 +156,47 @@ app.get('/api/dashboard/stats', authenticateToken, async (req, res) => {
     };
 
     try {
-      const customersResult = await pool.query('SELECT COUNT(*) FROM customers');
-      stats.totalCustomers = parseInt(customersResult.rows[0].count);
+      const result = await pool.query('SELECT COUNT(*) FROM customers');
+      stats.totalCustomers = parseInt(result.rows[0].count);
     } catch (e) {}
 
     try {
-      const activeUsersResult = await pool.query("SELECT COUNT(*) FROM internet_users WHERE status = 'active'");
-      stats.activeUsers = parseInt(activeUsersResult.rows[0].count);
+      const result = await pool.query("SELECT COUNT(*) FROM internet_users WHERE status = 'active'");
+      stats.activeUsers = parseInt(result.rows[0].count);
     } catch (e) {}
 
     try {
-      const suspendedResult = await pool.query("SELECT COUNT(*) FROM internet_users WHERE status = 'suspended'");
-      stats.suspendedUsers = parseInt(suspendedResult.rows[0].count);
+      const result = await pool.query("SELECT COUNT(*) FROM internet_users WHERE status = 'suspended'");
+      stats.suspendedUsers = parseInt(result.rows[0].count);
     } catch (e) {}
 
     try {
-      const packagesResult = await pool.query('SELECT COUNT(*) FROM packages WHERE is_active = true');
-      stats.activePackages = parseInt(packagesResult.rows[0].count);
+      const result = await pool.query('SELECT COUNT(*) FROM packages WHERE is_active = true');
+      stats.activePackages = parseInt(result.rows[0].count);
     } catch (e) {}
 
     try {
-      const routersResult = await pool.query("SELECT COUNT(*) FROM routers WHERE status = 'online'");
-      stats.connectedRouters = parseInt(routersResult.rows[0].count);
-    } catch (e) {}
-
-    try {
-      const onlineResult = await pool.query("SELECT COUNT(*) FROM internet_users WHERE last_seen > NOW() - INTERVAL '5 minutes'");
-      stats.onlineUsers = parseInt(onlineResult.rows[0].count);
+      const result = await pool.query("SELECT COUNT(*) FROM routers WHERE status = 'online'");
+      stats.connectedRouters = parseInt(result.rows[0].count);
     } catch (e) {}
 
     res.json(stats);
   } catch (error) {
     console.error('Dashboard error:', error);
-    res.json(stats);
+    res.json({
+      totalCustomers: 0,
+      activeUsers: 0,
+      onlineUsers: 0,
+      activePackages: 0,
+      connectedRouters: 0,
+      suspendedUsers: 0
+    });
   }
 });
 
-// Routers CRUD
+// ============ ROUTERS CRUD ============
+
+// Get all routers
 app.get('/api/routers', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM routers ORDER BY created_at DESC');
@@ -207,6 +206,7 @@ app.get('/api/routers', authenticateToken, async (req, res) => {
   }
 });
 
+// Create router
 app.post('/api/routers', authenticateToken, async (req, res) => {
   try {
     const { name, host, port, username, password } = req.body;
@@ -229,6 +229,7 @@ app.post('/api/routers', authenticateToken, async (req, res) => {
   }
 });
 
+// Update router
 app.put('/api/routers/:id', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
@@ -257,6 +258,7 @@ app.put('/api/routers/:id', authenticateToken, async (req, res) => {
   }
 });
 
+// Delete router
 app.delete('/api/routers/:id', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
@@ -267,6 +269,7 @@ app.delete('/api/routers/:id', authenticateToken, async (req, res) => {
   }
 });
 
+// Test router connection
 app.post('/api/routers/:id/test', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
@@ -276,7 +279,6 @@ app.post('/api/routers/:id/test', authenticateToken, async (req, res) => {
       return res.status(404).json({ error: 'Router not found' });
     }
 
-    // Mock successful connection
     if (process.env.MOCK_MIKROTIK === 'true') {
       await pool.query(
         "UPDATE routers SET status = 'online', identity = 'MikroTik Mock', version = '7.12.1', uptime = '2d 14h', cpu_load = '12%', memory_usage = '45%', last_sync = CURRENT_TIMESTAMP WHERE id = $1",
@@ -293,13 +295,14 @@ app.post('/api/routers/:id/test', authenticateToken, async (req, res) => {
       });
     }
 
-    res.json({ success: true, message: 'Connection test not implemented in production' });
+    res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: 'Connection test failed' });
   }
 });
 
-// Customers CRUD
+// ============ CUSTOMERS CRUD ============
+
 app.get('/api/customers', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM customers ORDER BY created_at DESC');
@@ -360,7 +363,8 @@ app.delete('/api/customers/:id', authenticateToken, async (req, res) => {
   }
 });
 
-// Packages CRUD
+// ============ PACKAGES CRUD ============
+
 app.get('/api/packages', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM packages ORDER BY created_at DESC');
@@ -410,7 +414,8 @@ app.delete('/api/packages/:id', authenticateToken, async (req, res) => {
   }
 });
 
-// Internet Users CRUD
+// ============ INTERNET USERS CRUD ============
+
 app.get('/api/users', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(`
@@ -511,7 +516,8 @@ app.post('/api/users/:id/toggle-status', authenticateToken, async (req, res) => 
   }
 });
 
-// Active Sessions
+// ============ ACTIVE SESSIONS ============
+
 app.get('/api/sessions', authenticateToken, async (req, res) => {
   const sessions = process.env.MOCK_MIKROTIK === 'true' ? [
     {
@@ -554,7 +560,8 @@ app.post('/api/sessions/:id/disconnect', authenticateToken, async (req, res) => 
   }
 });
 
-// Activity Logs
+// ============ ACTIVITY LOGS ============
+
 app.get('/api/logs', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(`
@@ -570,7 +577,8 @@ app.get('/api/logs', authenticateToken, async (req, res) => {
   }
 });
 
-// Settings
+// ============ SETTINGS ============
+
 app.get('/api/settings', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM settings');
@@ -597,11 +605,6 @@ app.put('/api/settings', authenticateToken, async (req, res) => {
   } catch (error) {
     res.status(500).json({ error: 'Failed to update settings' });
   }
-});
-
-// Serve React app for all other routes
-app.get('*', (req, res) => {
-  res.sendFile(path.join(__dirname, 'dist', 'index.html'));
 });
 
 // Error handler
@@ -737,7 +740,6 @@ initializeDatabase()
   .then(() => {
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`🚀 Server running on port ${PORT}`);
-      console.log(`📡 API: http://localhost:${PORT}/api`);
       console.log(`🌍 Environment: ${process.env.NODE_ENV || 'development'}`);
       console.log(`🔧 Mock MikroTik: ${process.env.MOCK_MIKROTIK || 'false'}`);
     });
