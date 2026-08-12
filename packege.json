@@ -1,5 +1,5 @@
 {
-  "name": "kijanilink-backend",
+  "name": "backend",
   "version": "1.0.0",
   "description": "ISP Manager - Backend API",
   "main": "server.js",
